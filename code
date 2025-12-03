@@ -1,0 +1,856 @@
+import sys, time, threading, math
+import csv
+from dataclasses import dataclass
+import tkinter as tk
+from tkinter import ttk, messagebox
+from tkinter.filedialog import asksaveasfilename
+
+import numpy as np
+from pathlib import Path
+
+# Matplotlib embed
+import matplotlib
+matplotlib.use("TkAgg")
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.figure import Figure
+
+# Optional deps
+try:
+    import pyvisa
+except Exception:
+    pyvisa = None
+
+try:
+    import serial
+except Exception:
+    serial = None
+
+# Optional Pillow for logos
+try:
+    from PIL import Image, ImageTk
+except Exception:
+    Image = None
+    ImageTk = None
+
+
+# ---------------------------- Simulation Models ---------------------------- #
+def _solve_vbe_from_vbb_rb(VBB: float, RB: float, IS: float=1e-12, VT: float=0.02585, n: float=1.8) -> float:
+    """Solve VBE from source VBB and base resistor RB using diode eq:
+       (VBB - VBE)/RB = IS * exp(VBE/(n*VT))"""
+    V = max(0.0, min(1.0, 0.62 if VBB>0.62 else VBB*0.95))
+    for _ in range(25):
+        Id = IS * math.exp(V/(n*VT))
+        f  = (VBB - V)/RB - Id
+        dfdv = -1.0/RB - (Id/(n*VT))
+        step = -f/dfdv
+        V += step
+        if abs(step) < 1e-6:
+            break
+    return max(0.0, min(1.0, V))
+
+def _bjt_small_model_IB(VBE: float, IS: float=1e-12, VT: float=0.02585, n: float=1.8) -> float:
+    """Return IB (A) from VBE using diode eq: IB≈IS*exp(VBE/(n*VT))"""
+    return IS * math.exp(VBE/(n*VT))
+
+def simulate_base_measure(VBB_set: float, RB: float) -> tuple[float, float]:
+    VBE = _solve_vbe_from_vbb_rb(VBB_set, RB)
+    IB  = _bjt_small_model_IB(VBE)
+    VBE += np.random.normal(0, 0.0005)
+    return VBE, max(IB, 0.0)
+
+def simulate_collector_measure(VCC_set: float, IB: float, RC: float, beta: float=120.0, VCEsat: float=0.10) -> tuple[float, float]:
+    IC_try = beta * IB
+    VCE_try = VCC_set - IC_try*RC
+    if VCE_try <= VCEsat:
+        IC = max((VCC_set - VCEsat)/RC, 0.0)
+        VCE = VCEsat
+    else:
+        IC = max(IC_try, 0.0)
+        VCE = VCE_try
+    VCE += np.random.normal(0, 0.002)
+    return max(VCE, 0.0), max(IC, 0.0)
+
+
+# ------------------------------ Drivers Layer ------------------------------ #
+class RelayBase:
+    def to_base(self): ...
+    def to_collector(self): ...
+
+class RelaySerial(RelayBase):
+    def __init__(self, port: str, baud: int=115200, timeout: float=0.5):
+        if serial is None:
+            raise RuntimeError("pyserial not available")
+        self.ser = serial.Serial(port, baudrate=baud, timeout=timeout)
+        time.sleep(1.6)
+        self.ser.read_all()
+    def _cmd(self, c: str):
+        self.ser.write((c+"\n").encode("ascii"))
+        self.ser.flush()
+        time.sleep(0.05)
+        _ = self.ser.read_all()
+    def to_base(self): self._cmd("1")
+    def to_collector(self): self._cmd("2")
+
+class RelaySim(RelayBase):
+    def to_base(self): pass
+    def to_collector(self): pass
+
+class PSUBase:
+    def select(self, ch:int): ...
+    def apply(self, ch:int, v:float, i_lim:float): ...
+    def output(self, ch:int, on:bool): ...
+    def meas_v(self, ch:int) -> float: ...
+
+class PSUVisa(PSUBase):
+    def __init__(self, addr: str):
+        if pyvisa is None:
+            raise RuntimeError("pyvisa not available")
+        rm = pyvisa.ResourceManager()
+        self.dev = rm.open_resource(addr, timeout=5000)
+        try:
+            idn = self.dev.query("*IDN?").strip()
+        except Exception:
+            idn = "<IDN error>"
+        print("[PSU]", idn)
+    def select(self, ch:int):
+        self.dev.write(f"INST:SEL CH{ch}")
+    def apply(self, ch:int, v:float, i_lim:float):
+        name = {1:"P6V", 2:"P30V", 3:"N30V"}.get(ch, "P6V")
+        self.dev.write(f"APPL {name},{float(v)},{float(i_lim)}")
+    def output(self, ch:int, on:bool):
+        self.dev.write(f"OUTP {'ON' if on else 'OFF'},(@{ch})")
+    def meas_v(self, ch:int) -> float:
+        try:
+            return float(self.dev.query(f"MEAS:VOLT? CH{ch}"))
+        except Exception:
+            return float("nan")
+
+class PSUSim(PSUBase):
+    def __init__(self):
+        self.vset  = {1:0.0, 2:0.0, 3:0.0}
+        self.ilim  = {1:0.05, 2:0.5, 3:0.5}
+        self.state = {1:False, 2:False, 3:False}
+    def select(self, ch:int): pass
+    def apply(self, ch:int, v:float, i_lim:float):
+        self.vset[ch] = float(v); self.ilim[ch] = float(i_lim)
+    def output(self, ch:int, on:bool):
+        self.state[ch] = bool(on)
+    def meas_v(self, ch:int) -> float:
+        v = self.vset[ch] if self.state[ch] else 0.0
+        return max(v + np.random.normal(0, 0.002), 0.0)
+
+class DMMBase:
+    def read_v(self) -> float: ...
+
+class DMMVisa(DMMBase):
+    def __init__(self, addr: str):
+        if pyvisa is None:
+            raise RuntimeError("pyvisa not available")
+        rm = pyvisa.ResourceManager()
+        self.dev = rm.open_resource(addr, timeout=5000)
+        try:
+            idn = self.dev.query("*IDN?").strip()
+        except Exception:
+            idn = "<IDN error>"
+        print("[DMM]", idn)
+        try:
+            self.dev.write("CONF:VOLT:DC AUTO")
+            self.dev.write("SENS:VOLT:DC:NPLC 0.06")
+        except Exception:
+            pass
+    def read_v(self) -> float:
+        try:
+            return float(self.dev.query("READ?"))
+        except Exception:
+            try:
+                return float(self.dev.query("MEAS:VOLT:DC?"))
+            except Exception:
+                return float("nan")
+
+class DMMSim(DMMBase):
+    def __init__(self):
+        self._value = 0.0
+    def set_value(self, v: float): self._value = float(v)
+    def read_v(self) -> float:
+        return self._value + np.random.normal(0, 0.0008)
+
+
+# ---------------------------- App configuration ---------------------------- #
+@dataclass
+class AppConfig:
+    psu_addr: str = "USB0::0x2A8D::0x8F01::CN63150019::INSTR"  # EDU36311A
+    dmm_addr: str = "USB0::0x2A8D::0x8E01::CN63420144::INSTR"  # EDU34450A
+    relay_port: str = "COM8"
+    relay_baud: int = 115200
+
+    RB: float = 980.0
+    RC: float = 1200.0
+
+    # IB curve sweep (single curve)
+    VBB_START: float = 0.40
+    VBB_STOP:  float = 0.85
+    VBB_STEP:  float = 0.01
+    VCC_HOLD:  float = 5.0
+
+    # IC curves sweep (multi-curve)
+    VBB_LIST: str   = "0.55, 0.575, 0.60, 0.625"
+    VCC_START: float = 0.0
+    VCC_STOP:  float = 10.0
+    VCC_STEP:  float = 0.50
+
+    ILIM_VBB_A: float = 0.02
+    ILIM_VCC_A: float = 0.20
+    IB_uA_limit: float = 300.0
+    IC_mA_limit: float = 15.0
+    settle_s: float = 0.08
+
+
+# ------------------------------- Main GUI App ------------------------------ #
+class BJTApp(tk.Tk):
+    # ------------------------------ Logo helpers ----------------------------- #
+    def _set_logo_image(self, pil_img=None, tk_img=None):
+        if tk_img is not None:
+            self._logo_tk = tk_img
+            self.logo_label.configure(image=self._logo_tk, text="")
+            return
+        if pil_img is not None and ImageTk is not None:
+            w, h = pil_img.size
+            scale = min(140 / max(w, 1), 140 / max(h, 1))
+            new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
+            pil_img = pil_img.resize(new_size)
+            self._logo_tk = ImageTk.PhotoImage(pil_img)
+            self.logo_label.configure(image=self._logo_tk, text="")
+            return
+        self.logo_label.configure(text="UBU\nLOGO", image="")
+        self._logo_tk = None
+
+    def load_logo(self, path: str | None = None):
+        candidates = []
+        if path: candidates.append(Path(path))
+        here = Path(__file__).parent
+        candidates += [here / "ubu_logo.png", here / "ubu_logo.jpg"]
+        candidates += [Path("ubu_logo.png"), Path("ubu_logo.jpg")]
+        for c in candidates:
+            try:
+                if not c.exists(): continue
+                if Image is not None and ImageTk is not None:
+                    img = Image.open(c).convert("RGBA")
+                    self._set_logo_image(pil_img=img); return
+                # Fallback: Tk PhotoImage for PNG/GIF
+                try:
+                    tkimg = tk.PhotoImage(file=str(c))
+                    self._set_logo_image(tk_img=tkimg); return
+                except Exception:
+                    pass
+            except Exception:
+                continue
+        self._set_logo_image(None)
+
+    def __init__(self):
+        super().__init__()
+        self.title("BJT Analyzer — IB & IC")
+        self.geometry("1280x780")
+        self.minsize(1100, 660)
+
+        self.cfg = AppConfig()
+        self.sim_mode = tk.BooleanVar(value=True)
+
+        # Instruments
+        self.psu = None  # type: PSUBase | None
+        self.dmm = None  # type: DMMBase | None
+        self.relay = None  # type: RelayBase | None
+
+        self.stop_flag = threading.Event()
+
+        # storage for evaluation and timers
+        self.last_ib_points = []  # list[(VBE, IBuA)]
+        self.last_ic_curves = []  # list[{'VCE':[], 'ICmA':[], 'IBuA':[]}]
+        self.last_durations = {'IB': None, 'IC': None}
+
+        self._build_layout()
+
+    # -------------------------- UI layout & widgets ------------------------ #
+    def _build_layout(self):
+        # Left controls panel
+        left = ttk.Frame(self, padding=10)
+        left.pack(side=tk.LEFT, fill=tk.Y)
+
+        # Right plots panel
+        right = ttk.Frame(self)
+        right.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        # ---- UBU Logo (top-left) ----
+        lab_logo = ttk.LabelFrame(left, text="UBU", padding=6)
+        lab_logo.pack(fill=tk.X, pady=(0,6))
+        self.logo_label = ttk.Label(lab_logo, anchor="center", width=20)
+        self.logo_label.pack(fill=tk.X, pady=(2,4))
+        # Auto-load logo
+        self._logo_tk = None
+        self.load_logo()
+
+        # ---- Connections section ----
+        lab_conn = ttk.LabelFrame(left, text="Connection & Mode", padding=8)
+        lab_conn.pack(fill=tk.X)
+
+        ttk.Checkbutton(lab_conn, text="Simulation mode (no hardware)",
+                        variable=self.sim_mode).grid(row=0, column=0, columnspan=3, sticky="w")
+
+        ttk.Label(lab_conn, text="PSU VISA:").grid(row=1, column=0, sticky="e")
+        self.ent_psu = ttk.Entry(lab_conn, width=36)
+        self.ent_psu.insert(0, self.cfg.psu_addr); self.ent_psu.grid(row=1, column=1, columnspan=2, sticky="we")
+
+        ttk.Label(lab_conn, text="DMM VISA:").grid(row=2, column=0, sticky="e")
+        self.ent_dmm = ttk.Entry(lab_conn, width=36)
+        self.ent_dmm.insert(0, self.cfg.dmm_addr); self.ent_dmm.grid(row=2, column=1, columnspan=2, sticky="we")
+
+        ttk.Label(lab_conn, text="Relay COM:").grid(row=3, column=0, sticky="e")
+        self.ent_com = ttk.Entry(lab_conn, width=14)
+        self.ent_com.insert(0, self.cfg.relay_port); self.ent_com.grid(row=3, column=1, sticky="w")
+        ttk.Label(lab_conn, text="baud").grid(row=3, column=1, sticky="e")
+        self.ent_baud = ttk.Entry(lab_conn, width=8)
+        self.ent_baud.insert(0, str(self.cfg.relay_baud)); self.ent_baud.grid(row=3, column=2, sticky="w")
+
+        ttk.Button(lab_conn, text="Connect", command=self.on_connect).grid(row=4, column=0, pady=4, sticky="we")
+        ttk.Button(lab_conn, text="Disconnect", command=self.on_disconnect).grid(row=4, column=1, pady=4, sticky="we")
+        self.lbl_status = ttk.Label(lab_conn, text="Disconnected", foreground="red")
+        self.lbl_status.grid(row=4, column=2, sticky="e")
+        for i in range(3): lab_conn.columnconfigure(i, weight=1)
+
+        # ---- PSU controls ----
+        lab_psu = ttk.LabelFrame(left, text="PSU — Channels", padding=8)
+        lab_psu.pack(fill=tk.X, pady=(8,4))
+
+        self.psu_rows = {}
+        for idx, ch in enumerate([1,2,3], start=0):
+            frm = ttk.Frame(lab_psu); frm.grid(row=idx, column=0, sticky="we", pady=2)
+            ttk.Label(frm, text=f"CH{ch} V/I:").grid(row=0, column=0, sticky="e")
+            e_v = ttk.Entry(frm, width=7); e_v.insert(0, "0.0"); e_v.grid(row=0, column=1)
+            e_i = ttk.Entry(frm, width=7); e_i.insert(0, "0.20" if ch!=1 else "0.02"); e_i.grid(row=0, column=2)
+            ttk.Button(frm, text="Set", command=lambda c=ch, ev=e_v, ei=e_i: self.psu_set(c, ev.get(), ei.get())).grid(row=0, column=3, padx=2)
+            ttk.Button(frm, text="ON",  command=lambda c=ch: self.psu_out(c, True)).grid(row=0, column=4, padx=2)
+            ttk.Button(frm, text="OFF", command=lambda c=ch: self.psu_out(c, False)).grid(row=0, column=5, padx=2)
+            ttk.Button(frm, text="Meas PSU", command=lambda c=ch: self.meas_psu(c)).grid(row=0, column=6, padx=2)
+            lbl = ttk.Label(frm, text="V=—"); lbl.grid(row=0, column=7, padx=2)
+            self.psu_rows[ch] = dict(ev=e_v, ei=e_i, lab=lbl)
+            frm.columnconfigure(7, weight=1)
+
+        # ---- DMM & Relay ----
+        lab_dmm = ttk.LabelFrame(left, text="DMM & Relay", padding=8)
+        lab_dmm.pack(fill=tk.X, pady=(4,8))
+        ttk.Button(lab_dmm, text="Measure Base (Vb)", command=self.do_measure_base).grid(row=0, column=0, sticky="we", padx=2, pady=2)
+        ttk.Button(lab_dmm, text="Measure Collector (Vc)", command=self.do_measure_collector).grid(row=0, column=1, sticky="we", padx=2, pady=2)
+        self.lbl_vb = ttk.Label(lab_dmm, text="Vb=— V"); self.lbl_vb.grid(row=1, column=0, sticky="w")
+        self.lbl_vc = ttk.Label(lab_dmm, text="Vc=— V"); self.lbl_vc.grid(row=1, column=1, sticky="e")
+        for i in range(2): lab_dmm.columnconfigure(i, weight=1)
+
+        # ---- Test settings ----
+        lab_test = ttk.LabelFrame(left, text="Test Settings", padding=8)
+        lab_test.pack(fill=tk.X)
+        ttk.Label(lab_test, text="RB (Ω)").grid(row=0, column=0, sticky="e")
+        self.e_RB = ttk.Entry(lab_test, width=8); self.e_RB.insert(0, str(self.cfg.RB)); self.e_RB.grid(row=0, column=1, sticky="w")
+        ttk.Label(lab_test, text="RC (Ω)").grid(row=0, column=2, sticky="e")
+        self.e_RC = ttk.Entry(lab_test, width=8); self.e_RC.insert(0, str(self.cfg.RC)); self.e_RC.grid(row=0, column=3, sticky="w")
+
+        ttk.Label(lab_test, text="IB: VBB start/stop/step (V)").grid(row=1, column=0, sticky="e")
+        self.e_vbb_s = ttk.Entry(lab_test, width=6); self.e_vbb_s.insert(0, str(self.cfg.VBB_START)); self.e_vbb_s.grid(row=1, column=1, sticky="w")
+        self.e_vbb_e = ttk.Entry(lab_test, width=6); self.e_vbb_e.insert(0, str(self.cfg.VBB_STOP));  self.e_vbb_e.grid(row=1, column=2, sticky="w")
+        self.e_vbb_t = ttk.Entry(lab_test, width=6); self.e_vbb_t.insert(0, str(self.cfg.VBB_STEP));  self.e_vbb_t.grid(row=1, column=3, sticky="w")
+
+        ttk.Label(lab_test, text="IC: VBB list (V)").grid(row=2, column=0, sticky="e")
+        self.e_vbb_list = ttk.Entry(lab_test, width=24); self.e_vbb_list.insert(0, self.cfg.VBB_LIST); self.e_vbb_list.grid(row=2, column=1, columnspan=3, sticky="we")
+
+        ttk.Label(lab_test, text="VCC start/stop/step (V)").grid(row=3, column=0, sticky="e")
+        self.e_vcc_s = ttk.Entry(lab_test, width=6); self.e_vcc_s.insert(0, str(self.cfg.VCC_START)); self.e_vcc_s.grid(row=3, column=1, sticky="w")
+        self.e_vcc_e = ttk.Entry(lab_test, width=6); self.e_vcc_e.insert(0, str(self.cfg.VCC_STOP));  self.e_vcc_e.grid(row=3, column=2, sticky="w")
+        self.e_vcc_t = ttk.Entry(lab_test, width=6); self.e_vcc_t.insert(0, str(self.cfg.VCC_STEP));  self.e_vcc_t.grid(row=3, column=3, sticky="w")
+
+        ttk.Label(lab_test, text="Ib limit (µA)").grid(row=4, column=0, sticky="e")
+        self.e_ib_lim = ttk.Entry(lab_test, width=6); self.e_ib_lim.insert(0, str(self.cfg.IB_uA_limit)); self.e_ib_lim.grid(row=4, column=1, sticky="w")
+        ttk.Label(lab_test, text="Ic limit (mA)").grid(row=4, column=2, sticky="e")
+        self.e_ic_lim = ttk.Entry(lab_test, width=6); self.e_ic_lim.insert(0, str(self.cfg.IC_mA_limit)); self.e_ic_lim.grid(row=4, column=3, sticky="w")
+
+        ttk.Label(lab_test, text="Settle (s)").grid(row=5, column=0, sticky="e")
+        self.e_settle = ttk.Entry(lab_test, width=6); self.e_settle.insert(0, str(self.cfg.settle_s)); self.e_settle.grid(row=5, column=1, sticky="w")
+        ttk.Label(lab_test, text="Hold VCC for IB test (V)").grid(row=5, column=2, sticky="e")
+        self.e_vcc_hold = ttk.Entry(lab_test, width=6); self.e_vcc_hold.insert(0, str(self.cfg.VCC_HOLD)); self.e_vcc_hold.grid(row=5, column=3, sticky="w")
+
+        ttk.Button(lab_test, text="Start IB–VBE", command=self.start_ib_test).grid(row=6, column=0, sticky="we", pady=(6,2))
+        ttk.Button(lab_test, text="Start IC–VCE", command=self.start_ic_test).grid(row=6, column=1, sticky="we", pady=(6,2))
+        ttk.Button(lab_test, text="Stop", command=self.stop).grid(row=6, column=2, sticky="we", pady=(6,2))
+        ttk.Button(lab_test, text="Clear Plots", command=self.clear_plots).grid(row=6, column=3, sticky="we", pady=(6,2))
+        ttk.Button(lab_test, text="Save CSV", command=self.save_csv).grid(row=7, column=0, columnspan=4, sticky="we", pady=(4,2))
+        for i in range(4): lab_test.columnconfigure(i, weight=1)
+
+        
+        # ------------------------- Right: Matplotlib area -------------------- #
+        plots = ttk.Frame(right)
+        plots.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        fig = Figure(figsize=(7.5, 5.2), dpi=100, layout="constrained")
+        self.ax_ib = fig.add_subplot(211)
+        self.ax_ic = fig.add_subplot(212)
+
+        self.ax_ib.set_title("IB–VBE")
+        self.ax_ib.set_xlabel("VBE (V)")
+        self.ax_ib.set_ylabel("IB (µA)")
+        self.ax_ib.grid(True, which="both", linestyle="--", alpha=0.35)
+
+        self.ax_ic.set_title("IC–VCE")
+        self.ax_ic.set_xlabel("VCE (V)")
+        self.ax_ic.set_ylabel("IC (mA)")
+        self.ax_ic.grid(True, which="both", linestyle="--", alpha=0.35)
+
+        self.canvas = FigureCanvasTkAgg(fig, master=plots)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        NavigationToolbar2Tk(self.canvas, plots)
+
+        # ---- Result (bottom-right, under graphs) ----
+        self.result_frame = ttk.LabelFrame(right, text="BJT Result", padding=8)
+        self.result_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 6))
+        self.lbl_result = ttk.Label(self.result_frame, text="BJT: ยังไม่สรุป", anchor="center", font=("Segoe UI", 12, "bold"), foreground="gray")
+        self.lbl_result.pack(fill=tk.X)
+        self.lbl_result_detail = ttk.Label(self.result_frame, text="Run tests to evaluate", foreground="#555")
+        self.lbl_result_detail.pack(fill=tk.X)
+        # Timers
+        trow = ttk.Frame(self.result_frame); trow.pack(fill=tk.X, pady=(6,0))
+        ttk.Label(trow, text="IB time:").pack(side=tk.LEFT)
+        self.lbl_time_ib = ttk.Label(trow, text="— s"); self.lbl_time_ib.pack(side=tk.LEFT, padx=(4,12))
+        ttk.Label(trow, text="IC time:").pack(side=tk.LEFT)
+        self.lbl_time_ic = ttk.Label(trow, text="— s"); self.lbl_time_ic.pack(side=tk.LEFT, padx=4)
+
+    # ------------------------------- Helpers -------------------------------- #
+    def log_status(self, txt:str, ok:bool=False):
+        self.lbl_status.configure(text=txt, foreground=("green" if ok else "red"))
+        self.update_idletasks()
+
+    def on_connect(self):
+        try:
+            self.on_disconnect()
+        except Exception:
+            pass
+        if self.sim_mode.get():
+            self.psu = PSUSim(); self.dmm = DMMSim(); self.relay = RelaySim()
+            self.log_status("Simulated instruments ready", ok=True); return
+        try:
+            self.psu = PSUVisa(self.ent_psu.get().strip())
+            self.dmm = DMMVisa(self.ent_dmm.get().strip())
+            self.relay = RelaySerial(self.ent_com.get().strip(), int(self.ent_baud.get().strip()))
+            self.log_status("Connected", ok=True)
+        except Exception as e:
+            self.on_disconnect()
+            messagebox.showerror("Connect error", str(e))
+
+    def on_disconnect(self):
+        self.psu = None; self.dmm = None; self.relay = None
+        self.log_status("Disconnected")
+
+    def psu_set(self, ch:int, v:str, i:str):
+        if self.psu is None:
+            messagebox.showwarning("PSU", "Not connected"); return
+        try:
+            v = float(v); i = float(i)
+            self.psu.apply(ch, v, i)
+        except Exception as e:
+            messagebox.showerror("PSU", f"Set error: {e}")
+
+    def psu_out(self, ch:int, on:bool):
+        if self.psu is None:
+            messagebox.showwarning("PSU", "Not connected"); return
+        try:
+            self.psu.output(ch, on)
+        except Exception as e:
+            messagebox.showerror("PSU", f"Output error: {e}")
+
+    def meas_psu(self, ch:int):
+        if self.psu is None:
+            messagebox.showwarning("PSU", "Not connected"); return
+        try:
+            v = self.psu.meas_v(ch)
+            self.psu_rows[ch]["lab"].configure(text=f"V={v:.3f} V")
+        except Exception as e:
+            messagebox.showerror("PSU", f"Measure error: {e}")
+
+    def do_measure_base(self):
+        if self.dmm is None or self.relay is None:
+            messagebox.showwarning("DMM", "Not connected"); return
+        try:
+            self.relay.to_base()
+            if isinstance(self.dmm, DMMSim):
+                VBB = self.psu.vset[1] if isinstance(self.psu, PSUSim) and self.psu.state[1] else 0.0
+                RB = float(self.e_RB.get())
+                VBE, IB = simulate_base_measure(VBB, RB)
+                self.dmm.set_value(VBE)
+            v = self.dmm.read_v()
+            self.lbl_vb.configure(text=f"Vb={v:.3f} V")
+        except Exception as e:
+            messagebox.showerror("DMM", f"Read error: {e}")
+
+    def do_measure_collector(self):
+        if self.dmm is None or self.relay is None:
+            messagebox.showwarning("DMM", "Not connected"); return
+        try:
+            self.relay.to_collector()
+            if isinstance(self.dmm, DMMSim):
+                VCC = self.psu.vset[2] if isinstance(self.psu, PSUSim) and self.psu.state[2] else 0.0
+                RB  = float(self.e_RB.get()); RC = float(self.e_RC.get())
+                VBB = self.psu.vset[1] if isinstance(self.psu, PSUSim) and self.psu.state[1] else 0.6
+                VBE, IB = simulate_base_measure(VBB, RB)
+                VCE, IC = simulate_collector_measure(VCC, IB, RC)
+                self.dmm.set_value(VCE)
+            v = self.dmm.read_v()
+            self.lbl_vc.configure(text=f"Vc={v:.3f} V")
+        except Exception as e:
+            messagebox.showerror("DMM", f"Read error: {e}")
+
+    def start_ib_test(self):
+        if self.psu is None or self.dmm is None or self.relay is None:
+            messagebox.showwarning("Run", "Connect instruments first (or use Simulation mode)."); return
+
+        try:
+            RB = float(self.e_RB.get())
+            VBB_s = float(self.e_vbb_s.get()); VBB_e = float(self.e_vbb_e.get()); VBB_t = float(self.e_vbb_t.get())
+            settle = float(self.e_settle.get())
+            ib_lim = float(self.e_ib_lim.get())
+            vcc_hold = float(self.e_vcc_hold.get())
+        except Exception as e:
+            messagebox.showerror("Settings", f"Parse error: {e}"); return
+
+        self.clear_ib_plot()
+        self.stop_flag.clear()
+        self.last_ib_points = []
+
+        def worker():
+            t_start_ib = time.perf_counter()
+            try:
+                self.psu.apply(1, 0.0, float(self.psu_rows[1]["ei"].get())); self.psu.output(1, True)
+                self.psu.apply(2, vcc_hold, float(self.psu_rows[2]["ei"].get())); self.psu.output(2, True)
+            except Exception as e:
+                messagebox.showerror("PSU", f"Setup error: {e}"); return
+
+            VBE_vals = []; IBuA_vals = []
+            for VBB in np.arange(VBB_s, VBB_e + 1e-12, VBB_t):
+                if self.stop_flag.is_set(): break
+                try:
+                    self.psu.apply(1, float(VBB), float(self.psu_rows[1]["ei"].get()))
+                    time.sleep(settle)
+                    self.relay.to_base()
+                    if isinstance(self.dmm, DMMSim):
+                        VBE, IB = simulate_base_measure(VBB, RB)
+                        self.dmm.set_value(VBE)
+                        VBB_meas = VBB + np.random.normal(0, 0.002)
+                    else:
+                        vbe_meas = self.dmm.read_v()
+                        VBB_meas = self.psu.meas_v(1)
+                        IB = max((VBB_meas - vbe_meas) / RB, 0.0)
+                        VBE = vbe_meas
+                    if IB*1e6 > ib_lim:
+                        self.log_status(f"SAFE: Ib {IB*1e6:.1f} µA > limit", ok=False); break
+
+                    VBE_vals.append(VBE); IBuA_vals.append(IB*1e6); self.last_ib_points.append((VBE, IB*1e6))
+
+                    self.ax_ib.cla()
+                    self.ax_ib.set_title("IB–VBE"); self.ax_ib.set_xlabel("VBE (V)"); self.ax_ib.set_ylabel("IB (µA)"); self.ax_ib.grid(True, which="both", linestyle="--", alpha=0.35)
+                    self.ax_ib.plot(VBE_vals, IBuA_vals, "o-")
+                    self.canvas.draw_idle()
+                except Exception as e:
+                    messagebox.showerror("Run", f"IB test error: {e}"); break
+
+            # stop timer
+            try:
+                t_ib = time.perf_counter() - t_start_ib
+                self.last_durations['IB'] = t_ib
+                self.lbl_time_ib.configure(text=f"{t_ib:.2f} s")
+            except Exception:
+                pass
+
+            # evaluate
+            try: self.evaluate_bjt()
+            except Exception: pass
+
+            # off
+            try: self.psu.output(1, False)
+            except Exception: pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_ic_test(self):
+        if self.psu is None or self.dmm is None or self.relay is None:
+            messagebox.showwarning("Run", "Connect instruments first (or use Simulation mode)."); return
+
+        try:
+            RB = float(self.e_RB.get()); RC = float(self.e_RC.get())
+            vbb_list = [float(s) for s in self.e_vbb_list.get().replace(";",",").split(",") if s.strip()]
+            vcc_s = float(self.e_vcc_s.get()); vcc_e = float(self.e_vcc_e.get()); vcc_t = float(self.e_vcc_t.get())
+            settle = float(self.e_settle.get())
+            ib_lim = float(self.e_ib_lim.get()); ic_lim = float(self.e_ic_lim.get())
+        except Exception as e:
+            messagebox.showerror("Settings", f"Parse error: {e}"); return
+
+        if not vbb_list:
+            messagebox.showwarning("Settings", "VBB list is empty."); return
+
+        self.clear_ic_plot()
+        self.stop_flag.clear()
+        self.last_ic_curves = []
+
+        def worker():
+            t_start_ic = time.perf_counter()
+            try:
+                self.psu.apply(1, 0.0, float(self.psu_rows[1]["ei"].get())); self.psu.output(1, True)
+                self.psu.apply(2, 0.0, float(self.psu_rows[2]["ei"].get())); self.psu.output(2, True)
+            except Exception as e:
+                messagebox.showerror("PSU", f"Setup error: {e}"); return
+
+            for VBB in vbb_list:
+                if self.stop_flag.is_set(): break
+                try:
+                    self.psu.apply(1, float(VBB), float(self.psu_rows[1]["ei"].get())); time.sleep(settle)
+                except Exception as e:
+                    messagebox.showerror("PSU", f"Apply VBB error: {e}"); break
+
+                VCE_curve = []; ICmA_curve = []; IBuA_curve = []
+                for VCC in np.arange(vcc_s, vcc_e + 1e-12, vcc_t):
+                    if self.stop_flag.is_set(): break
+                    try:
+                        self.psu.apply(2, float(VCC), float(self.psu_rows[2]["ei"].get())); time.sleep(settle)
+
+                        # measure Ib
+                        self.relay.to_base()
+                        if isinstance(self.dmm, DMMSim):
+                            VBE, IB = simulate_base_measure(VBB, RB)
+                            self.dmm.set_value(VBE)
+                            VBB_meas = VBB + np.random.normal(0, 0.002)
+                        else:
+                            Vb = self.dmm.read_v()
+                            VBB_meas = self.psu.meas_v(1)
+                            IB = max((VBB_meas - Vb)/RB, 0.0)
+                        IBuA_curve.append(IB*1e6)
+                        if IB*1e6 > ib_lim:
+                            self.log_status(f"SAFE: Ib {IB*1e6:.1f} µA > limit", ok=False); break
+
+                        # measure VCE/IC
+                        self.relay.to_collector()
+                        if isinstance(self.dmm, DMMSim):
+                            VCE, IC = simulate_collector_measure(VCC, IB, RC)
+                            self.dmm.set_value(VCE)
+                            VCC_meas = VCC + np.random.normal(0, 0.002)
+                        else:
+                            Vc = self.dmm.read_v()
+                            VCC_meas = self.psu.meas_v(2)
+                            VCE = Vc
+                            IC = max((VCC_meas - Vc)/RC, 0.0)
+                        if IC*1e3 > ic_lim:
+                            self.log_status(f"SAFE: Ic {IC*1e3:.1f} mA > limit", ok=False); break
+
+                        VCE_curve.append(VCE); ICmA_curve.append(IC*1e3)
+
+                        # progressive plot (legend added after curve done)
+                        self.ax_ic.plot(VCE_curve, ICmA_curve, "o-")
+                        self.ax_ic.set_title("IC–VCE"); self.ax_ic.set_xlabel("VCE (V)"); self.ax_ic.set_ylabel("IC (mA)"); self.ax_ic.grid(True, which="both", linestyle="--", alpha=0.35)
+                        self.canvas.draw_idle()
+                    except Exception as e:
+                        messagebox.showerror("Run", f"IC test error: {e}"); break
+
+                if VCE_curve:
+                    # label by Ib median
+                    try:
+                        import numpy as _np
+                        ib_med = float(_np.median(IBuA_curve)) if IBuA_curve else float('nan')
+                        label_txt = f"Ib≈{ib_med:.1f} µA" if IBuA_curve else f"VBB≈{VBB:.3f} V"
+                    except Exception:
+                        label_txt = f"VBB≈{VBB:.3f} V"
+                    self.ax_ic.plot(VCE_curve, ICmA_curve, "-", label=label_txt)
+                    self.ax_ic.legend(loc="best", title="Curve by Ib")
+                    self.canvas.draw_idle()
+                    # store for evaluation
+                    self.last_ic_curves.append({'VCE': VCE_curve[:], 'ICmA': ICmA_curve[:], 'IBuA': IBuA_curve[:]})
+
+            # stop timer
+            try:
+                t_ic = time.perf_counter() - t_start_ic
+                self.last_durations['IC'] = t_ic
+                self.lbl_time_ic.configure(text=f"{t_ic:.2f} s")
+            except Exception:
+                pass
+
+            # evaluate
+            try: self.evaluate_bjt()
+            except Exception: pass
+
+            # off
+            try: self.psu.output(1, False); self.psu.output(2, False)
+            except Exception: pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def stop(self):
+        self.stop_flag.set()
+        self.log_status("Stopping...", ok=False)
+
+    def clear_plots(self):
+        self.clear_ib_plot(); self.clear_ic_plot()
+        self.canvas.draw_idle()
+
+    def clear_ib_plot(self):
+        self.ax_ib.cla(); self.ax_ib.set_title("IB–VBE"); self.ax_ib.set_xlabel("VBE (V)"); self.ax_ib.set_ylabel("IB (µA)")
+        self.ax_ib.grid(True, which="both", linestyle="--", alpha=0.35)
+
+    def clear_ic_plot(self):
+        self.ax_ic.cla(); self.ax_ic.set_title("IC–VCE"); self.ax_ic.set_xlabel("VCE (V)"); self.ax_ic.set_ylabel("IC (mA)")
+        self.ax_ic.grid(True, which="both", linestyle="--", alpha=0.35)
+
+    # ------------------------------ Evaluation ------------------------------ #
+    def set_result(self, state: str, detail: str = ""):
+        state_u = state.upper()
+        color = {"GOOD":"green", "BAD":"red", "UNKNOWN":"gray"}.get(state_u, "gray")
+        text = {"GOOD":"BJT: ดี", "BAD":"BJT: ไม่ดี", "UNKNOWN":"BJT: ยังไม่สรุป"}.get(state_u, "BJT: ยังไม่สรุป")
+        self.lbl_result.configure(text=text, foreground=color)
+        self.lbl_result_detail.configure(text=detail)
+
+    def evaluate_bjt(self):
+        """Datasheet-guided heuristics:
+        - IB–VBE: slope ln(IB) vs VBE ~ 20–50 1/V (n≈1–2 @25°C).
+        - β (=IC/IB): at ~10 mA expect ≥75; near ~150 mA ~100–300. For low mA we accept ≥50.
+        - VCE(min) when driven should be low (indicative of saturation capability) ~≤0.35 V.
+        """
+        good_flags = []
+        details = []
+
+        # IB–VBE slope
+        try:
+            pts = [(v, i) for (v, i) in self.last_ib_points if i > 0]
+            if len(pts) >= 6:
+                import numpy as _np
+                V = _np.array([p[0] for p in pts], float)
+                IB_A = _np.array([p[1]*1e-6 for p in pts], float)
+                Y = _np.log(IB_A)
+                k, b = _np.polyfit(V, Y, 1)
+                slope = float(k)
+                ok = 15.0 <= slope <= 60.0
+                good_flags.append(ok)
+                details.append(f"IB–VBE slope≈{slope:.1f} 1/V ({'ok' if ok else 'out'})")
+            else:
+                details.append("IB–VBE: จุดข้อมูลน้อย")
+        except Exception as e:
+            details.append(f"IB–VBE: error {e}")
+
+        # IC–VCE β and behavior
+        try:
+            curves = [c for c in self.last_ic_curves if c.get('IBuA')]
+            if len(curves) >= 1:
+                import numpy as _np
+                ib_med_list = []; ic_mean_list = []; beta_list = []; vce_min_list = []
+                for c in curves:
+                    ib_med = float(_np.median(c['IBuA']))
+                    ic_mean = float(_np.mean(c['ICmA']))
+                    vce_min = float(_np.min(c['VCE'])) if c['VCE'] else float('nan')
+                    ib_med_list.append(ib_med); ic_mean_list.append(ic_mean); vce_min_list.append(vce_min)
+                    if ib_med > 1e-6:
+                        beta = (ic_mean / ib_med) * 1000.0
+                        beta_list.append(beta)
+
+                if beta_list:
+                    beta_med = float(_np.median(beta_list))
+                    ic_med_ma = float(_np.median(ic_mean_list))
+                    if ic_med_ma >= 100.0:
+                        ok_beta = 80.0 <= beta_med <= 350.0
+                    elif ic_med_ma >= 5.0:
+                        ok_beta = 50.0 <= beta_med <= 350.0
+                    else:
+                        ok_beta = 35.0 <= beta_med <= 350.0
+                    corr = float(_np.corrcoef(ib_med_list, ic_mean_list)[0,1]) if len(ib_med_list) >= 2 else 1.0
+                    ok_corr = corr > 0.6
+                    vce_min_overall = float(_np.nanmin(vce_min_list)) if vce_min_list else float('nan')
+                    ok_vcesat = (vce_min_overall <= 0.35) if not _np.isnan(vce_min_overall) else True
+
+                    good_flags.append(ok_beta and ok_corr and ok_vcesat)
+                    details.append(f"β≈{beta_med:.0f} (ok:{ok_beta}), corr(Ib,Ic)≈{corr:.2f} (ok:{ok_corr}), VCE(min)≈{vce_min_overall:.2f} V (ok:{ok_vcesat})")
+                else:
+                    details.append("IC–VCE: คำนวณ β ไม่ได้")
+            else:
+                details.append("IC–VCE: ยังไม่มีเส้นโค้ง")
+        except Exception as e:
+            details.append(f"IC–VCE: error {e}")
+
+        if not good_flags:
+            self.set_result("UNKNOWN", "ยังไม่มีข้อมูลเพียงพอ")
+        else:
+            if all(good_flags):
+                self.set_result("GOOD", " | ".join(details))
+            else:
+                self.set_result("BAD", " | ".join(details))
+    
+    # ------------------------------ CSV Save function (moved inside class) ------------------------------ #
+    def save_csv(self):
+        import csv
+        from tkinter.filedialog import asksaveasfilename
+        from tkinter import messagebox
+
+        path = asksaveasfilename(
+            title="Save CSV",
+            defaultextension=".csv",
+            filetypes=[("CSV files","*.csv"), ("All files","*.*")]
+        )
+        if not path:
+            return
+
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+
+                # ===== Section 1: IB–VBE =====
+                w.writerow(["# Section", "IB–VBE"])
+                w.writerow(["# RB(ohm)", self.e_RB.get()])
+                w.writerow(["# VBB start(V)", self.e_vbb_s.get()])
+                w.writerow(["# VBB stop(V)", self.e_vbb_e.get()])
+                w.writerow(["# VBB step(V)", self.e_vbb_t.get()])
+                w.writerow(["# settle(s)", self.e_settle.get()])
+                if hasattr(self, "last_durations") and self.last_durations.get("IB") is not None:
+                    w.writerow(["# duration(s)", f"{self.last_durations['IB']:.3f}"])
+                w.writerow(["VBE_V", "IB_uA"])
+                if getattr(self, "last_ib_points", None):
+                    for vbe, ib_uA in self.last_ib_points:
+                        w.writerow([f"{vbe:.6f}", f"{ib_uA:.6f}"])
+
+                # Separator
+                w.writerow([]); w.writerow([])
+
+                # ===== Section 2: IC–VCE =====
+                w.writerow(["# Section", "IC–VCE"])
+                w.writerow(["# RB(ohm)", self.e_RB.get()])
+                w.writerow(["# RC(ohm)", self.e_RC.get()])
+                w.writerow(["# VBB list(V)", self.e_vbb_list.get()])
+                w.writerow(["# VCC start(V)", self.e_vcc_s.get()])
+                w.writerow(["# VCC stop(V)", self.e_vcc_e.get()])
+                w.writerow(["# VCC step(V)", self.e_vcc_t.get()])
+                w.writerow(["# Ic limit(mA)", self.e_ic_lim.get()])
+                w.writerow(["# Ib limit(uA)", self.e_ib_lim.get()])
+                w.writerow(["# settle(s)", self.e_settle.get()])
+                if hasattr(self, "last_durations") and self.last_durations.get("IC") is not None:
+                    w.writerow(["# duration(s)", f"{self.last_durations['IC']:.3f}"])
+                w.writerow(["curve_id", "point_idx", "IB_uA", "VCE_V", "IC_mA"])
+                if getattr(self, "last_ic_curves", None):
+                    for ci, c in enumerate(self.last_ic_curves, start=1):
+                        VCE = c.get("VCE", [])
+                        ICmA = c.get("ICmA", [])
+                        IBuA = c.get("IBuA", [])
+                        n = min(len(VCE), len(ICmA), len(IBuA))
+                        for pi in range(n):
+                            w.writerow([ci, pi,
+                                        f"{IBuA[pi]:.6f}",
+                                        f"{VCE[pi]:.6f}",
+                                        f"{ICmA[pi]:.6f}"])
+
+            self.log_status(f"Saved: {path}", ok=True)
+            messagebox.showinfo("Save CSV", f"บันทึกแล้ว:{path}")
+
+        except Exception as e:
+            self.log_status("Save error", ok=False)
+            messagebox.showerror("Save CSV", str(e))
+
+
+def main():
+    app = BJTApp()
+    app.mainloop()
+
+if __name__ == "__main__":
+    main()
